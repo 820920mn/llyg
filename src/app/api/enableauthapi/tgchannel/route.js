@@ -10,6 +10,34 @@ const corsHeaders = {
 	'Content-Type': 'application/json'
 };
 
+// ===== 短链：短码 -> TG file_id 映射（存 D1，TG 存储不变） =====
+const SHORT_CHARS = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789'; // 去掉易混淆 0O1Il
+function genShortCode(len = 6) {
+  const arr = new Uint8Array(len);
+  crypto.getRandomValues(arr);
+  let s = '';
+  for (let i = 0; i < len; i++) s += SHORT_CHARS[arr[i] % SHORT_CHARS.length];
+  return s;
+}
+
+// 幂等建表 + 插入映射，失败返回 null（调用方回退原始长链，绝不影响上传）
+async function saveShortLink(d1, code, fileId) {
+  if (!d1) return null;
+  try {
+    await d1.prepare(`CREATE TABLE IF NOT EXISTS short_links (
+      code TEXT PRIMARY KEY,
+      file_id TEXT NOT NULL,
+      created TEXT
+    )`).run();
+    await d1.prepare(
+      'INSERT INTO short_links (code, file_id, created) VALUES (?, ?, ?)'
+    ).bind(code, fileId, new Date().toISOString()).run();
+    return code;
+  } catch (e) {
+    return null;
+  }
+}
+
 export async function POST(request) {
 	const { env, cf, ctx } = getRequestContext();
 	
@@ -66,10 +94,21 @@ export async function POST(request) {
 		let responseData = await res_img.json();
 		const fileData = await getFile(responseData);
 
+		// 生成短链（TG 频道存储不变，只把 file_id 映射成短码）；失败自动回退长链
+		let shortCode = null;
+		if (fileData && fileData.file_id) {
+			for (let attempt = 0; attempt < 3 && !shortCode; attempt++) {
+				const c = genShortCode(6);
+				const saved = await saveShortLink(env.IMG, c, fileData.file_id);
+				if (saved) shortCode = c;
+			}
+		}
+		const sharePath = shortCode ? `/${shortCode}` : `/api/cfile/${fileData.file_id}`;
 		const data = {
-			"url": `${req_url.origin}/api/cfile/${fileData.file_id}`,
+			"url": `${req_url.origin}${sharePath}`,
 			"code": 200,
-			"name": fileData.file_name
+			"name": fileData.file_name,
+			"short": !!shortCode
 		}
 		if (!env.IMG) {
 			data.env_img = "null"
@@ -220,7 +259,6 @@ async function get_nowTime() {
 	const formattedDate = new Intl.DateTimeFormat('zh-CN', options).format(timedata);
 
 	return formattedDate
-
 }
 
 
